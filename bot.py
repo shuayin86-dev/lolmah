@@ -1425,10 +1425,19 @@ def init_db():
         # first_name/last_name) breaks every INSERT and /start dies with
         # "no such column". Parse our own CREATE statements above as the
         # single source of truth and add whatever is missing.
+        #
+        # Some old databases cannot be fixed by adding columns alone: a
+        # table whose primary key column had another name (users.id/chat_id
+        # instead of user_id), or a table with extra NOT NULL columns our
+        # INSERTs never fill (admin_logs.admin_chat_id, chat_id on
+        # withdrawal_requests), stays broken. Rebuild those tables into the
+        # current shape and copy their data across.
         try:
             import inspect as _inspect
             _src = _inspect.getsource(init_db)
             _expected = {}
+            _expected_pk = {}
+            _canonical_sql = {}
             for _m in re.finditer(r"CREATE TABLE IF NOT EXISTS (\w+)\s*\(", _src):
                 _tbl = _m.group(1)
                 _i = _m.end()
@@ -1439,6 +1448,7 @@ def init_db():
                     elif _src[_j] == ')':
                         _depth -= 1
                     _j += 1
+                _canonical_sql[_tbl] = _src[_m.start():_j]
                 _parts, _buf, _d = [], "", 0
                 for _ch in _src[_i:_j - 1]:
                     if _ch == '(':
@@ -1451,18 +1461,39 @@ def init_db():
                     else:
                         _buf += _ch
                 _parts.append(_buf)
+                _pk_cols = []
                 for _p in _parts:
                     _p = _p.strip()
                     if not _p:
                         continue
                     _name = _p.split()[0].strip('`"[]')
                     if _name.upper() in ("PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"):
+                        if re.match(r"PRIMARY\s+KEY\s*\(", _p, re.I):
+                            _inside = _p[_p.index('(') + 1:_p.rindex(')')]
+                            _pk_cols = [x.strip().strip('`"[]')
+                                        for x in _inside.split(',') if x.strip()]
                         continue  # table-level constraint, not a column
                     _expected.setdefault(_tbl, {})[_name] = _p
+                    if re.search(r"\bPRIMARY\s+KEY\b", _p, re.I):
+                        _expected_pk.setdefault(_tbl, []).append(_name)
+                if _pk_cols:
+                    _expected_pk[_tbl] = _pk_cols
+
+            # Old column -> new column names. Lets a rebuilt legacy table keep
+            # its rows instead of starting empty after a restore.
+            _legacy_aliases = {
+                "users": {"chat_id": "user_id", "id": "user_id",
+                          "created_at": "join_date", "last_seen_at": "last_active"},
+                "withdrawal_requests": {"chat_id": "user_id", "method": "payment_method",
+                                        "reviewed_by": "admin_id", "reviewed_at": "processed_at",
+                                        "created_at": "timestamp"},
+                "admin_logs": {"admin_chat_id": "admin_id", "created_at": "created"},
+            }
             for _tbl, _cols in _expected.items():
-                _have = {r[1] for r in c.execute(f"PRAGMA table_info({_tbl})")}
-                if not _have:
+                _info = c.execute(f"PRAGMA table_info({_tbl})").fetchall()
+                if not _info:
                     continue  # table did not exist — the CREATE above made it complete
+                _have = {r[1] for r in _info}
                 for _name, _decl in _cols.items():
                     if _name not in _have:
                         try:
@@ -1470,6 +1501,58 @@ def init_db():
                             logger.info(f"Schema backfill: added {_tbl}.{_name}")
                         except Exception:
                             pass  # e.g. a constraint column ALTER cannot add
+                # Re-read after the ALTERs to decide if a rebuild is needed.
+                _info = c.execute(f"PRAGMA table_info({_tbl})").fetchall()
+                _have_after = {r[1] for r in _info}
+                _need_ok = set(_cols) <= _have_after
+                _actual_pk = [r[1] for r in sorted(
+                    (r for r in _info if r[5]), key=lambda r: r[5])]
+                _pk_ok = set(_actual_pk) == set(_expected_pk.get(_tbl, []))
+                _extra_blockers = [r[1] for r in _info
+                                   if r[1] not in _cols and r[3] and r[4] is None]
+                if _need_ok and _pk_ok and not _extra_blockers:
+                    continue
+                _aliases = _legacy_aliases.get(_tbl, {})
+                _old_cols = [r[1] for r in _info]
+                _legacy = _tbl + "_legacy"
+                _n = 1
+                while c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                                (_legacy,)).fetchone():
+                    _n += 1
+                    _legacy = f"{_tbl}_legacy_{_n}"
+                try:
+                    c.execute("SAVEPOINT heal_tbl")
+                    c.execute(f"ALTER TABLE {_tbl} RENAME TO {_legacy}")
+                    c.execute(_canonical_sql[_tbl])
+                    _ins_cols, _sel_exprs = [], []
+                    for _nc in _cols:
+                        _src_col = None
+                        if _nc in _old_cols:
+                            _src_col = _nc
+                        else:
+                            for _oc, _nn in _aliases.items():
+                                if _nn == _nc and _oc in _old_cols:
+                                    _src_col = _oc
+                                    break
+                        if _src_col:
+                            _ins_cols.append(_nc)
+                            _sel_exprs.append(f'"{_src_col}"')
+                            if _src_col != _nc:
+                                logger.info(f"Schema heal: {_tbl}.{_src_col} -> {_tbl}.{_nc}")
+                    if _ins_cols:
+                        c.execute(
+                            f'INSERT INTO "{_tbl}" ({",".join(_ins_cols)}) '
+                            f'SELECT {",".join(_sel_exprs)} FROM "{_legacy}"')
+                    c.execute("RELEASE SAVEPOINT heal_tbl")
+                    logger.info(f"Schema heal: rebuilt legacy table {_tbl} "
+                                f"(kept old data in {_legacy})")
+                except Exception as _heal_err:
+                    try:
+                        c.execute("ROLLBACK TO SAVEPOINT heal_tbl")
+                        c.execute("RELEASE SAVEPOINT heal_tbl")
+                    except Exception:
+                        pass
+                    logger.warning(f"Schema heal failed for {_tbl}: {_heal_err}")
         except Exception as e:
             logger.warning(f"Schema backfill skipped: {e}")
 
@@ -1896,7 +1979,7 @@ def temp_admin_remaining(user_id):
 BACKUP_DIR = os.path.join(PERSISTENT_DIR, "backups")
 os.makedirs(BACKUP_DIR, exist_ok=True)
 
-REQUIRED_DB_TABLES = ("users", "admins", "bot_settings")
+REQUIRED_DB_TABLES = ("users",)
 
 def db_stats():
     """Row counts per table, for the admin overview."""
@@ -1959,6 +2042,35 @@ def validate_db_file(path):
         return False, f"Missing required tables: {', '.join(missing)}"
     return True, f"{len(tables)} tables, {size:,} bytes"
 
+def _copy_db_into_live(src_path):
+    """Replace the live DB contents with src_path through SQLite itself.
+
+    Copying the file over bot.db while other threads keep connections open
+    (panels, forwarders) left stale WAL files and locked databases behind.
+    The SQLite backup API writes the uploaded data through the live
+    connection so every open connection sees the new data safely.
+    """
+    src = sqlite3.connect(src_path, timeout=30)
+    try:
+        # Fold any WAL from the uploaded file into the backup.
+        try:
+            src.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+        dst = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            dst.execute("PRAGMA busy_timeout=10000")
+            src.backup(dst)
+            try:
+                dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
 def restore_db_from(upload_path):
     """Replace the live DB with the uploaded one. Keeps a rollback copy."""
     backup = make_backup_copy("pre_restore")
@@ -1966,21 +2078,15 @@ def restore_db_from(upload_path):
         return False, "Could not create rollback backup - restore aborted"
     try:
         with _db_lock:
-            conn = _get_conn()
-            conn.close()
-            # Drop WAL/SHM sidecars so the replacement is clean
-            for suffix in ("-wal", "-shm"):
-                side = DB_PATH + suffix
-                if os.path.exists(side):
-                    os.remove(side)
-            shutil.copyfile(upload_path, DB_PATH)
+            _copy_db_into_live(upload_path)
         logger.info("DB restored from uploaded file")
         return True, backup
     except Exception as e:
         logger.error(f"Restore failed: {e}")
         # Roll back to the safety copy
         try:
-            shutil.copyfile(backup, DB_PATH)
+            with _db_lock:
+                _copy_db_into_live(backup)
         except Exception:
             pass
         return False, f"Restore failed and was rolled back: {e}"
