@@ -1,0 +1,9 @@
+.venv/
+seen_messages.json
+__pycache__/
+*.pyc
+bot.db
+choice_seen.json
+choice_sesskey.txt
+/data/
+app/data/
