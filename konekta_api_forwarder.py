@@ -61,8 +61,6 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from premium_emoji import (  # noqa: E402
-    DEFAULT_BOT_LINK,
-    DEFAULT_CHANNEL_LINK,
     build_otp_group_message,
     kb_without_copy,
     premiumize,
@@ -74,7 +72,6 @@ from premium_emoji import (  # noqa: E402
 from temp_numbers_api_forwarder import (  # noqa: E402
     _clean_service,
     _sms_key,
-    extract_otp,
     get_bot_link,
     get_bot_token,
     get_channel_link,

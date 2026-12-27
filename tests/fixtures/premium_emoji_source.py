@@ -4,6 +4,7 @@
 # instead of shipping a custom emoji id that Telegram rejects.
 
 OPERATOR_NAMED = {
+    "dollar": ("💵", "5348469219761626211"),
     "ok":     ("✅", "5352694861990501856"),
     "no":     ("❌", "6267000941547885720"),
     "warn":   ("⚠️", "5336944168944047463"),

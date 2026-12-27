@@ -47,7 +47,6 @@ from telebot import types
 
 try:
     import socketio
-    import engineio
     SOCKETIO_AVAILABLE = True
 except ImportError:
     SOCKETIO_AVAILABLE = False
@@ -1102,9 +1101,27 @@ def _btn_text_and_icon(text, icon, icon_id):
                 text = rest
     return text, icon_id
 
+# Telegram caps callback_data at 64 BYTES. A long folder/user/app value in a
+# callback used to make Telegram reject the whole keyboard. Long callbacks are
+# stored under a short cb_<hash> token and expanded again on click.
+_CALLBACK_STORE = {}
+
+def _safe_callback_data(data):
+    raw = str(data).encode("utf-8")
+    if len(raw) <= 64:
+        return str(data)
+    key = hashlib.md5(raw).hexdigest()[:16]
+    _CALLBACK_STORE[key] = str(data)
+    if len(_CALLBACK_STORE) > 2000:
+        for old in list(_CALLBACK_STORE.keys())[:500]:
+            _CALLBACK_STORE.pop(old, None)
+    return "cb_" + key
+
 def ibtn(text, callback_data=None, url=None, style=None, copy_text_str=None, icon=None, icon_id=None):
     # Fixed: Strip premium emoji HTML tags from button text (buttons don't support HTML)
     text, icon_id = _btn_text_and_icon(text, icon, icon_id)
+    if callback_data:
+        callback_data = _safe_callback_data(callback_data)
     kwargs = {"text": text}
     if copy_text_str:
         # Fallback path only: if this telebot cannot attach a copy_text
@@ -1151,7 +1168,7 @@ def raw_btn(text, url=None, callback_data=None, style=None, icon=None):
     if url:
         b["url"] = url
     if callback_data:
-        b["callback_data"] = callback_data
+        b["callback_data"] = _safe_callback_data(callback_data)
     if style:
         b["style"] = style
     # Note: icon_custom_emoji_id omitted for raw API calls (no safe wrapper)
@@ -3189,11 +3206,12 @@ def available_numbers_in_rows(rows):
 
 def _folder_callback_key(folder_name):
     """Pipe-free callback token, capped by BYTES so the whole callback_data
-    stays under Telegram's 64-character limit even for non-ASCII names."""
+    stays under Telegram's 64-byte limit even after the longest prefix
+    (`admin_folder_files|`) and for non-ASCII names."""
     name = str(folder_name or "").strip().replace("|", "/")
     raw = name.encode("utf-8")
-    if len(raw) > 50:
-        name = raw[:50].decode("utf-8", "ignore")
+    if len(raw) > 42:
+        name = raw[:42].decode("utf-8", "ignore")
     return f"f:{name}"
 
 
@@ -3206,7 +3224,7 @@ def resolve_stock_scope(key):
             return None
         # A legacy name could have been byte-truncated into the callback, so an
         # exact miss falls back to the longest folder whose name starts with it.
-        if len(name.encode("utf-8")) >= 50 or not name.isascii():
+        if len(name.encode("utf-8")) >= 42 or not name.isascii():
             try:
                 names = [n for n, _c in get_folder_names()]
             except Exception:
@@ -11904,6 +11922,15 @@ def callback_handler(call):
 
 def _dispatch_callback(call, data, chat_id, msg_id, user_id):
     data = data or ""
+    if data.startswith("cb_"):
+        data = _CALLBACK_STORE.get(data[3:], data)
+        try:
+            call.data = data
+        except Exception:
+            pass
+    if data.endswith("|"):
+        bot.answer_callback_query(call.id, "❌ Invalid selection.", show_alert=True)
+        return
     # Fixed: maintenance blocks ALL non-admin callbacks
     if get_setting('maintenance') == '1' and not is_admin(user_id):
         # Allow close_menu and check_sub to still work (UI cleanup)
@@ -12482,7 +12509,6 @@ def fetch_number_logic(chat_id, app_name, country_key, message_id):
 
 # ---- 2FA and withdrawal step handlers ----
 def process_2fa_code(message):
-    st = user_states.get(message.chat.id, {})
     try:
         import pyotp
     except ImportError:
@@ -12509,7 +12535,6 @@ def process_2fa_code(message):
         bot.send_message(message.chat.id, f"❌ Error: {e}", parse_mode="HTML")
 
 def process_opay_phone(message):
-    st = user_states.get(message.chat.id, {})
     phone = message.text.strip()
     if not re.match(r'^[789]\d{9}$', phone):
         bot.reply_to(message, "❌ Invalid phone. Must be 10 digits starting with 7,8,9.", parse_mode="HTML")
@@ -12520,7 +12545,6 @@ def process_opay_phone(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_opay_name)
 
 def process_opay_name(message):
-    st = user_states.get(message.chat.id, {})
     name = message.text.strip()
     if len(name) < 2:
         bot.reply_to(message, "❌ Invalid name.", parse_mode="HTML")
@@ -12544,7 +12568,6 @@ def check_withdrawal_amount(user_id, amount):
     return None
 
 def process_opay_amount(message):
-    st = user_states.get(message.chat.id, {})
     try:
         amount = float(message.text.strip())
         if amount <= 0:
@@ -12568,7 +12591,6 @@ def process_opay_amount(message):
     user_states.pop(user_id, None)
 
 def process_usdt_address(message):
-    st = user_states.get(message.chat.id, {})
     address = message.text.strip()
     if not re.match(r'^0x[a-fA-F0-9]{40}$', address):
         bot.reply_to(message, "❌ Invalid BEP20 address.", parse_mode="HTML")
@@ -12579,7 +12601,6 @@ def process_usdt_address(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_usdt_amount)
 
 def process_usdt_amount(message):
-    st = user_states.get(message.chat.id, {})
     try:
         amount = float(message.text.strip())
         if amount <= 0:
@@ -12601,7 +12622,6 @@ def process_usdt_amount(message):
     user_states.pop(user_id, None)
 
 def process_upi_id(message):
-    st = user_states.get(message.chat.id, {})
     upi = message.text.strip()
     if '@' not in upi:
         bot.reply_to(message, "❌ Invalid UPI ID.", parse_mode="HTML")
@@ -12612,7 +12632,6 @@ def process_upi_id(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_upi_name)
 
 def process_upi_name(message):
-    st = user_states.get(message.chat.id, {})
     name = message.text.strip()
     if len(name) < 2:
         bot.reply_to(message, "❌ Invalid name.", parse_mode="HTML")
@@ -12625,7 +12644,6 @@ def process_upi_name(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_upi_amount)
 
 def process_upi_amount(message):
-    st = user_states.get(message.chat.id, {})
     try:
         amount = float(message.text.strip())
         if amount <= 0:
@@ -12649,7 +12667,6 @@ def process_upi_amount(message):
     user_states.pop(user_id, None)
 
 def process_others_country(message):
-    st = user_states.get(message.chat.id, {})
     raw = message.text.strip()
     currency = raw.upper() if re.match(r'^[A-Z]{3}$', raw) else None
     if not currency:
@@ -12660,7 +12677,6 @@ def process_others_country(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_holder)
 
 def process_others_holder(message):
-    st = user_states.get(message.chat.id, {})
     name = message.text.strip()
     if len(name) < 2:
         bot.reply_to(message, "❌ Invalid name.", parse_mode="HTML")
@@ -12673,7 +12689,6 @@ def process_others_holder(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_account)
 
 def process_others_account(message):
-    st = user_states.get(message.chat.id, {})
     acc = message.text.strip()
     if len(acc) < 4:
         bot.reply_to(message, "❌ Account number too short.", parse_mode="HTML")
@@ -12686,7 +12701,6 @@ def process_others_account(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_bank)
 
 def process_others_bank(message):
-    st = user_states.get(message.chat.id, {})
     bank = "Not provided" if message.text.lower() == '/skip' else message.text.strip()
     state = user_states.get(message.chat.id, {})
     state["others_bank"] = bank
@@ -12695,7 +12709,6 @@ def process_others_bank(message):
     bot.register_next_step_handler_by_chat_id(message.chat.id, process_others_amount)
 
 def process_others_amount(message):
-    st = user_states.get(message.chat.id, {})
     try:
         amount = float(message.text.strip())
         if amount <= 0:
@@ -13360,7 +13373,6 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             # Extract fields safely
             username = user[1] or ""
             first_name = user[2] or ""
-            last_name = user[3] or ""
             country_code = str(user[4] or "N/A")
             assigned_number = str(user[5] or "None")
             is_banned = "Yes" if user[6] else "No"
@@ -14517,7 +14529,6 @@ def handle_admin_callback(call, data, chat_id, msg_id):
 # ---- Admin step handlers ----
 @bot.message_handler(func=lambda msg: get_state(msg) == "waiting_db_file" and is_admin(msg.from_user.id), content_types=['document'])
 def handle_db_restore_file(message):
-    chat_id = message.chat.id
     doc = message.document
     # clear_state takes the message object (it pops chat.id and from_user.id).
     # Passing the bare ids raised AttributeError here, so the handler died

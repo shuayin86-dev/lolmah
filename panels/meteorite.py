@@ -343,7 +343,7 @@ def fetch_otps():
 
 # =========================== MAIN ===========================
 def main():
-    global total_otps_sent, last_sms_hashes, first_run
+    global total_otps_sent, first_run
 
     print("=" * 50)
     print(f"  {PANEL_NAME} OTP Bot")

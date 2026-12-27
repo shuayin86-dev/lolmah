@@ -330,7 +330,7 @@ def login():
 
         # Check if no longer on login page
         if "signin" not in final_url and "login" not in final_url:
-            logger.info(f"✅ Login OK (redirected away from login)")
+            logger.info("✅ Login OK (redirected away from login)")
             return True
 
         # EVS-style: URL may still say login but content has dashboard
@@ -424,7 +424,7 @@ def fetch_otps():
 # ═══════════════════════════ MAIN LOOP ═══════════════════════════
 
 def main():
-    global total_otps_sent, last_sms_hashes, first_run
+    global total_otps_sent, first_run
 
     print("=" * 55)
     print(f"  🔥 {PANEL_NAME} OTP Forwarder")
